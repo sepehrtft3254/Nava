@@ -1,0 +1,62 @@
+name: Assemble preview release
+on:
+  workflow_dispatch:
+    inputs:
+      macos_run:
+        description: Successful Build macOS DMG run ID
+        required: true
+        type: string
+permissions:
+  contents: write
+  actions: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Prepare verified dependencies
+        shell: pwsh
+        run: ./scripts/Prepare-Dependencies.ps1 -Part Cores
+      - name: Test Windows build
+        shell: pwsh
+        run: |
+          dotnet run --project tests/Nava.Tests/Nava.Tests.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { throw 'Tests failed' }
+      - name: Build portable package and source
+        shell: pwsh
+        run: ./scripts/Build.ps1
+      - name: Download verified macOS packages
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.macos_run }}
+          pattern: Nava-macos-*
+          path: dist
+          merge-multiple: true
+      - name: Verify and attach release files
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($arch in @('arm64', 'x64')) {
+            $name = "Nava-1.0.0-preview.1-macos-$arch"
+            $expected = ((Get-Content "dist/$name.sha256") -split '\s+')[0]
+            if ((Get-FileHash "dist/$name.dmg" -Algorithm SHA256).Hash -ne $expected) { throw "DMG checksum mismatch: $arch" }
+          }
+          $files = @(Get-ChildItem dist -File | Where-Object { $_.Extension -in @('.zip', '.dmg') -or $_.Name -like '*.tar.gz' })
+          $sums = $files | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name }
+          [IO.File]::WriteAllLines((Join-Path $PWD 'dist/SHA256SUMS.txt'), [string[]]$sums, [Text.UTF8Encoding]::new($false))
+          $assets = @(Get-ChildItem dist -File | ForEach-Object FullName)
+          gh release upload v1.0.0-preview.1 @assets --clobber --repo $env:GITHUB_REPOSITORY
+          if ($LASTEXITCODE -ne 0) { throw 'Release asset upload failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Nava-complete-release
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
