@@ -1,0 +1,20 @@
+[
+    {
+        "source":  "https://github.com/SagerNet/sing-box/releases/download/v1.14.8/sing-box-1.14.8-windows-amd64.zip",
+        "sha256":  "3d017d140f8036abbadb1d66da82511a79db26312e46b2df03f19ec89f5cec1f",
+        "file":  "sing-box.exe",
+        "version":  "1.14.8"
+    },
+    {
+        "source":  "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-windows-64.zip",
+        "sha256":  "1ca7a2cf61ba2c5d20b21a80d405b57933939751081cb289f07bd8ddf7cc3185",
+        "file":  "xray.exe",
+        "version":  "26.11.9"
+    },
+    {
+        "source":  "https://www.wintun.net/builds/wintun-0.14.1.zip",
+        "sha256":  "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce",
+        "file":  "wintun.dll",
+        "version":  "0.14.1"
+    }
+]

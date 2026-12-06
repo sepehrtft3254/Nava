@@ -1,0 +1,10 @@
+bin/
+obj/
+dist/
+artifacts/
+cores/*.exe
+cores/*.dll
+*.user
+*.suo
+upstream-source/*.tar.gz
+.DS_Store

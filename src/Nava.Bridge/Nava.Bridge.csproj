@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>NavaBridge</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../Nava.Core/Models.cs" Link="Models.cs" />
+    <Compile Include="../Nava.Core/ShareLinkParser.cs" Link="ShareLinkParser.cs" />
+    <Compile Include="../Nava.Core/ConfigurationBuilder.cs" Link="ConfigurationBuilder.cs" />
+  </ItemGroup>
+</Project>
