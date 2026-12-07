@@ -73,7 +73,7 @@ entries = [{"file": name, "sha256": hashlib.sha256((folder / name).read_bytes())
 PY
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
-lipo -verify_arch "$swiftarch" "$app/Contents/MacOS/Nava"
+lipo "$app/Contents/MacOS/Nava" -verify_arch "$swiftarch"
 bash "$root/scripts/test-macos.sh" "$app"
 xcrun swiftc -parse-as-library -swift-version 5 -O -D NAVA_TESTS -target "$swiftarch-apple-macosx14.0" \
   "$root/macos/Runtime.swift" "$root/macos/Nava.swift" "$root/tests/macos/RuntimeTests.swift" -o "$stage/NavaRuntimeTests" \

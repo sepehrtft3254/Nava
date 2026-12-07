@@ -1,6 +1,7 @@
 import Foundation
 import CryptoKit
 import Darwin
+import Network
 
 enum NavaError: LocalizedError {
     case message(String)
@@ -246,5 +247,30 @@ enum NetworkPort {
             if result == 0 && port >= 1024 && !excluding.contains(port) { return port }
         }
         throw NavaError.message("No local port is available.")
+    }
+}
+
+final class PortProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private let connection: NWConnection
+    private let continuation: CheckedContinuation<Bool, Never>
+    private var finished = false
+    init(port: Int, continuation: CheckedContinuation<Bool, Never>) {
+        connection = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: UInt16(port))!, using: .tcp)
+        self.continuation = continuation
+    }
+    func start() {
+        let queue = DispatchQueue(label: "nava.port")
+        connection.stateUpdateHandler = { [self] state in
+            switch state { case .ready: finish(true); case .failed, .cancelled: finish(false); default: break }
+        }
+        connection.start(queue: queue)
+        queue.asyncAfter(deadline: .now() + 0.2) { [self] in finish(false) }
+    }
+    private func finish(_ ready: Bool) {
+        lock.lock()
+        guard !finished else { lock.unlock(); return }
+        finished = true; lock.unlock()
+        connection.stateUpdateHandler = nil; connection.cancel(); continuation.resume(returning: ready)
     }
 }

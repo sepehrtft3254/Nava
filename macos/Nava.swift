@@ -151,12 +151,7 @@ enum Bridge {
             try Task.checkCancellation()
             if processes.contains(where: { !$0.isRunning }) { throw NavaError.message("A network engine failed to start.") }
             let ready = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
-                let connection = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: UInt16(value))!, using: .tcp)
-                let queue = DispatchQueue(label: "nava.port")
-                var finished = false
-                func finish(_ ready: Bool) { if finished { return }; finished = true; connection.cancel(); continuation.resume(returning: ready) }
-                connection.stateUpdateHandler = { state in switch state { case .ready: finish(true); case .failed: finish(false); default: break } }
-                connection.start(queue: queue); queue.asyncAfter(deadline: .now() + 0.2) { finish(false) }
+                PortProbe(port: value, continuation: continuation).start()
             }
             if ready { return }
             try await Task.sleep(nanoseconds: 100_000_000)
