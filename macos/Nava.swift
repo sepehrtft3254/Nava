@@ -17,10 +17,6 @@ struct Server: Codable, Identifiable, Hashable {
 }
 struct ImportResponse: Decodable { let profiles: [Server]; let issues: [String] }
 struct BuildResponse: Decodable { let singBox: String; let xray: String?; let apiSecret: String }
-enum NavaError: LocalizedError {
-    case message(String)
-    var errorDescription: String? { if case .message(let text) = self { return text }; return nil }
-}
 
 enum Vault {
     static let key: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "app.nava.desktop", kSecAttrAccount as String: "servers"]
@@ -45,21 +41,11 @@ enum Vault {
 
 enum Bridge {
     static var resources: URL { Bundle.main.resourceURL! }
-    static func request<T: Decodable>(_ object: [String: Any], as type: T.Type) async throws -> T {
+    static func request<T: Decodable>(_ object: [String: Any], resources: URL = Bridge.resources, as type: T.Type) async throws -> T {
         let data = try JSONSerialization.data(withJSONObject: object)
-        return try await Task.detached {
-            let process = Process(); process.executableURL = resources.appendingPathComponent("bridge/NavaBridge")
-            let input = Pipe(), output = Pipe(), error = Pipe()
-            process.standardInput = input; process.standardOutput = output; process.standardError = error
-            try process.run()
-            input.fileHandleForWriting.write(data); try input.fileHandleForWriting.close()
-            // Drain stdout while the helper runs so large imports cannot fill the pipe.
-            let bytes = output.fileHandleForReading.readDataToEndOfFile()
-            let errors = error.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            guard process.terminationStatus == 0 else { throw NavaError.message(String(data: errors, encoding: .utf8) ?? "Configuration could not be read.") }
-            return try JSONDecoder().decode(type, from: bytes)
-        }.value
+        let result = try await CommandRunner.run(resources.appendingPathComponent("bridge/NavaBridge"), input: data)
+        guard result.code == 0 else { throw NavaError.message(LogSanitizer().clean(String(decoding: result.error, as: UTF8.self))) }
+        return try JSONDecoder().decode(type, from: result.output)
     }
 }
 
@@ -71,34 +57,66 @@ enum Bridge {
     @Published var message = "Import a server link to get started."
     @Published var downloaded = "0 B"
     @Published var uploaded = "0 B"
-    @Published var logs: [String] = []
+    struct LogLine: Identifiable { let id = UUID(); let text: String }
+    @Published private(set) var logs: [LogLine] = []
     @Published var showImport = false
     @Published var importText = ""
-    @Published var port = "20808"
+    @Published var port = "20808" { didSet { if persistent { UserDefaults.standard.set(port, forKey: "proxyPort") } } }
+    @Published var proxyDNS = true { didSet { if persistent { UserDefaults.standard.set(proxyDNS, forKey: "proxyDNS") } } }
     @Published var checkResult = "Not checked"
-    private var processes: [Process] = []
+    private var processes: [CoreChild] = []
     private var runDirectory: URL?
     private var apiPort = 0
     private var apiSecret = ""
     private var stopping = false
     private var timer: Timer?
-    private var privateValues: [String] = []
+    private var statsTask: Task<Void, Never>?
+    private var logFlushTask: Task<Void, Never>?
+    private var connectionTask: Task<Void, Never>?
+    private var cleanupTask: Task<Void, Never>?
+    private var generation = 0
+    private var monitoring = false
+    private var shuttingDown = false
+    private let persistent: Bool
+    private let resources: URL
+    private let apiSession: URLSession
+    private var sanitizer = LogSanitizer()
+    lazy var logBuffer = BoundedLogBuffer { [weak self] in Task { @MainActor in self?.scheduleLogFlush() } }
+    var version: String { Bundle.main.object(forInfoDictionaryKey: "NavaVersion") as? String ?? "1.0.0-preview.4" }
+    var isPolling: Bool { timer != nil }
+    var activeCoreCount: Int { processes.filter { $0.isRunning }.count }
+    var coreIdentifiers: [pid_t] { processes.map(\.identifier) }
+    var runtimeDirectory: URL? { runDirectory }
     var selected: Server? { servers.first { $0.id == selection } }
-    init() {
-        do { servers = try Vault.load(); selection = servers.first?.id }
-        catch { message = error.localizedDescription }
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in Task { @MainActor in await self?.updateStats() } }
+    init(persistent: Bool = true, resources: URL = Bridge.resources) {
+        self.persistent = persistent; self.resources = resources
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.connectionProxyDictionary = [:]; configuration.urlCache = nil; configuration.httpCookieStorage = nil
+        configuration.timeoutIntervalForRequest = 2
+        apiSession = URLSession(configuration: configuration)
+        if persistent {
+            do { servers = try Vault.load(); selection = servers.first?.id }
+            catch { message = error.localizedDescription }
+            port = UserDefaults.standard.string(forKey: "proxyPort") ?? "20808"
+            proxyDNS = UserDefaults.standard.object(forKey: "proxyDNS") as? Bool ?? true
+        }
     }
-    func save() { do { try Vault.save(servers) } catch { message = error.localizedDescription } }
+    func save() { guard persistent else { return }; do { try Vault.save(servers) } catch { message = error.localizedDescription } }
     func importServers() async {
-        busy = true; defer { busy = false }
-        do {
-            let result = try await Bridge.request(["action": "import", "text": importText], as: ImportResponse.self)
-            var count = 0
-            for server in result.profiles where !servers.contains(where: { $0.outbound == server.outbound }) { servers.append(server); count += 1 }
-            selection = selection ?? servers.first?.id; save(); showImport = false; importText = ""
-            message = "Imported \(count) server(s)." + (result.issues.first.map { " \($0)" } ?? "")
-        } catch { message = error.localizedDescription }
+        guard !busy && !connected && !shuttingDown else { return }
+        generation += 1; let attempt = generation; busy = true
+        let task = Task {
+            do {
+                let result = try await Bridge.request(["action": "import", "text": importText], resources: resources, as: ImportResponse.self)
+                try ensureAttempt(attempt)
+                var count = 0
+                for server in result.profiles where !servers.contains(where: { $0.outbound == server.outbound }) { servers.append(server); count += 1 }
+                selection = selection ?? servers.first?.id; save(); showImport = false; importText = ""
+                message = "Imported \(count) server(s)." + (result.issues.first.map { " \($0)" } ?? "")
+            } catch { if generation == attempt { message = LogSanitizer().clean(error.localizedDescription) } }
+        }
+        connectionTask = task; await task.value
+        if generation == attempt { connectionTask = nil; busy = false }
     }
     func importFile() {
         let panel = NSOpenPanel(); panel.allowsMultipleSelection = false; panel.canChooseDirectories = false
@@ -111,58 +129,26 @@ enum Bridge {
         }
     }
     func removeSelected() { guard !connected && !busy else { return }; servers.removeAll { $0.id == selection }; selection = servers.first?.id; save() }
-    private func verifyCores() throws {
-        struct Entry: Decodable { let file: String; let sha256: String }
-        let directory = Bridge.resources.appendingPathComponent("cores")
-        let entries = try JSONDecoder().decode([Entry].self, from: Data(contentsOf: directory.appendingPathComponent("manifest.json")))
-        for file in ["sing-box", "xray"] {
-            guard let entry = entries.first(where: { $0.file == file }) else { throw NavaError.message("Core manifest is incomplete.") }
-            let digest = SHA256.hash(data: try Data(contentsOf: directory.appendingPathComponent(file))).map { String(format: "%02x", $0) }.joined()
-            guard digest == entry.sha256.lowercased() else { throw NavaError.message("Integrity check failed for \(file). Reinstall Nava.") }
-        }
-    }
-    private func freePort(excluding: Set<Int>) throws -> Int {
-        for _ in 0..<20 {
-            let fd = socket(AF_INET, SOCK_STREAM, 0)
-            guard fd >= 0 else { throw NavaError.message("Could not allocate a local port.") }
-            defer { Darwin.close(fd) }
-            var address = sockaddr_in(); address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); address.sin_family = sa_family_t(AF_INET)
-            address.sin_addr.s_addr = inet_addr("127.0.0.1")
-            let result = withUnsafePointer(to: &address) { pointer in pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
-            guard result == 0 else { continue }
-            var length = socklen_t(MemoryLayout<sockaddr_in>.size)
-            _ = withUnsafeMutablePointer(to: &address) { pointer in pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &length) } }
-            let candidate = Int(UInt16(bigEndian: address.sin_port))
-            if !excluding.contains(candidate) { return candidate }
-        }
-        throw NavaError.message("No local port is available.")
-    }
     private func validate(_ name: String, _ arguments: [String]) async throws {
-        let executable = Bridge.resources.appendingPathComponent("cores/" + name)
-        try await Task.detached {
-            let process = Process(); process.executableURL = executable; process.arguments = arguments
-            process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice
-            try process.run(); process.waitUntilExit()
-            guard process.terminationStatus == 0 else { throw NavaError.message("\(name) rejected this server configuration.") }
-        }.value
+        let result = try await CommandRunner.run(resources.appendingPathComponent("cores/" + name), arguments: arguments, timeout: 15)
+        guard result.code == 0 else { throw NavaError.message("\(name) rejected this server configuration. " + sanitizer.clean(String(decoding: result.error, as: UTF8.self))) }
     }
     private func startCore(_ name: String, _ arguments: [String]) throws {
-        let process = Process(); process.executableURL = Bridge.resources.appendingPathComponent("cores/" + name); process.arguments = arguments
-        let pipe = Pipe(); process.standardOutput = pipe; process.standardError = pipe
-        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            if data.isEmpty { handle.readabilityHandler = nil; return }
-            guard let text = String(data: data, encoding: .utf8) else { return }
-            Task { @MainActor in self?.appendLog(text) }
+        let attempt = generation
+        let output = CoreLogReader(sanitizer: sanitizer, buffer: logBuffer)
+        let error = CoreLogReader(sanitizer: sanitizer, buffer: logBuffer)
+        let child = CoreChild(executable: resources.appendingPathComponent("cores/" + name), arguments: arguments, stdout: output.receive, stderr: error.receive, stdoutFinished: output.finish, stderrFinished: error.finish) { [weak self] in
+            Task { @MainActor in
+                guard let self, self.generation == attempt, !self.stopping, self.connected else { return }
+                await self.disconnect()
+                self.message = "\(name) stopped unexpectedly. The local proxy has been released; check Diagnostics."
+            }
         }
-        process.terminationHandler = { [weak self] _ in Task { @MainActor in
-            guard let self, !self.stopping else { return }
-            self.message = "A network engine stopped. Check the server and Diagnostics."; self.disconnect()
-        } }
-        try process.run(); processes.append(process)
+        try child.start(); try child.writeInput(nil); processes.append(child)
     }
     private func waitForPort(_ value: Int) async throws {
         for _ in 0..<80 {
+            try Task.checkCancellation()
             if processes.contains(where: { !$0.isRunning }) { throw NavaError.message("A network engine failed to start.") }
             let ready = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
                 let connection = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: UInt16(value))!, using: .tcp)
@@ -178,86 +164,164 @@ enum Bridge {
         throw NavaError.message("The local proxy did not become ready.")
     }
     func connect() async {
-        if connected { disconnect(); return }
+        guard !busy && !shuttingDown else { return }
+        if connected { await disconnect(); return }
         guard let server = selected, let proxyPort = Int(port), (1024...65535).contains(proxyPort) else { message = "Select a server and a proxy port between 1024 and 65535."; return }
-        busy = true; stopping = false; defer { busy = false }
+        generation += 1; let attempt = generation
+        busy = true; stopping = false
+        let task = Task { await start(server, port: proxyPort, attempt: attempt) }
+        connectionTask = task
+        await task.value
+        if generation == attempt { connectionTask = nil; busy = false }
+    }
+    private func ensureAttempt(_ attempt: Int) throws {
+        try Task.checkCancellation()
+        if generation != attempt || shuttingDown { throw CancellationError() }
+    }
+    private func start(_ server: Server, port proxyPort: Int, attempt: Int) async {
         do {
-            try verifyCores()
-            privateValues = []
-            if let object = try? JSONSerialization.jsonObject(with: Data(server.outbound.utf8)) { collectSecrets(object) }
-            let bridgePort = try freePort(excluding: [proxyPort]); apiPort = try freePort(excluding: [proxyPort, bridgePort])
+            let cores = resources.appendingPathComponent("cores")
+            try await Task.detached { try CoreIntegrity.verify(cores) }.value
+            try ensureAttempt(attempt)
+            sanitizer = LogSanitizer(outbound: server.outbound)
+            let bridgePort = try NetworkPort.free(excluding: [proxyPort]); apiPort = try NetworkPort.free(excluding: [proxyPort, bridgePort])
             let serverObject = try JSONSerialization.jsonObject(with: JSONEncoder().encode(server))
-            let config = try await Bridge.request(["action": "build", "server": serverObject, "proxyPort": proxyPort, "bridgePort": bridgePort, "apiPort": apiPort], as: BuildResponse.self)
+            let config = try await Bridge.request(["action": "build", "server": serverObject, "proxyPort": proxyPort, "bridgePort": bridgePort, "apiPort": apiPort, "proxyDns": proxyDNS], resources: resources, as: BuildResponse.self)
+            try ensureAttempt(attempt)
             let root = FileManager.default.temporaryDirectory.appendingPathComponent("Nava-" + UUID().uuidString)
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]); runDirectory = root
             let sing = root.appendingPathComponent("sing-box.json"), xray = root.appendingPathComponent("xray.json")
             try config.singBox.write(to: sing, atomically: true, encoding: .utf8); try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: sing.path)
             try await validate("sing-box", ["check", "-c", sing.path])
+            try ensureAttempt(attempt)
             if let text = config.xray {
                 try text.write(to: xray, atomically: true, encoding: .utf8); try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: xray.path)
-                try await validate("xray", ["run", "-test", "-c", xray.path]); try startCore("xray", ["run", "-c", xray.path]); try await waitForPort(bridgePort)
+                try await validate("xray", ["run", "-test", "-c", xray.path]); try ensureAttempt(attempt)
+                try startCore("xray", ["run", "-c", xray.path]); try await waitForPort(bridgePort)
             }
-            try startCore("sing-box", ["run", "-c", sing.path]); try await waitForPort(proxyPort)
-            apiSecret = config.apiSecret; connected = true; checkResult = "Not checked"
+            try ensureAttempt(attempt)
+            apiSecret = config.apiSecret
+            try startCore("sing-box", ["run", "-c", sing.path])
+            try await waitForCoreStarted(); try await waitForPort(proxyPort); try ensureAttempt(attempt)
+            guard processes.allSatisfy({ $0.isRunning }) else { throw NavaError.message("A network engine stopped during startup.") }
+            connected = true; checkResult = "Not checked"; downloaded = "0 B"; uploaded = "0 B"
+            updateMonitoring()
             message = "Connected. Configure your app to use HTTP or SOCKS5 at 127.0.0.1:\(proxyPort)."
-        } catch { disconnect(); message = error.localizedDescription }
-    }
-    func disconnect() {
-        stopping = true; connected = false
-        for process in processes.reversed() where process.isRunning { process.terminate() }
-        // Reap terminated children off the UI thread; SIGKILL bounds shutdown if a core ignores SIGTERM.
-        let children = processes; let directory = runDirectory
-        processes = []; runDirectory = nil; apiSecret = ""
-        DispatchQueue.global().async {
-            for process in children {
-                for _ in 0..<40 { if !process.isRunning { break }; Thread.sleep(forTimeInterval: 0.05) }
-                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-                process.waitUntilExit()
-            }
-            if let directory { try? FileManager.default.removeItem(at: directory) }
+        } catch {
+            guard generation == attempt else { return }
+            await releaseChildren()
+            message = sanitizer.clean(error.localizedDescription)
         }
-        message = "Disconnected."
     }
-    private func collectSecrets(_ object: Any) {
-        if let values = object as? [String: Any] {
-            for (key, value) in values { if ["id", "uuid", "password", "auth_str", "private_key", "privateKey"].contains(key), let text = value as? String, text.count > 2 { privateValues.append(text) } else { collectSecrets(value) } }
-        } else if let array = object as? [Any] { array.forEach(collectSecrets) }
+    func disconnect() async {
+        if let cleanupTask { await cleanupTask.value; return }
+        generation += 1; busy = true; stopping = true; connected = false
+        let operation = connectionTask; connectionTask = nil; operation?.cancel()
+        updateMonitoring()
+        let children = processes, directory = runDirectory
+        processes = []; runDirectory = nil; apiSecret = ""
+        let cleanup = Task {
+            await operation?.value
+            await CoreChild.stopAll(children, directory: directory)
+        }
+        cleanupTask = cleanup; await cleanup.value; cleanupTask = nil
+        flushLogs(); busy = false; message = "Disconnected."
     }
-    private func appendLog(_ raw: String) {
-        var text = raw
-        for secret in privateValues { text = text.replacingOccurrences(of: secret, with: "[redacted]") }
-        text = text.replacingOccurrences(of: #"(?i)(?:vless|vmess|trojan|ss|hysteria2?|hy2|tuic|anytls)://\S+"#, with: "[private link]", options: .regularExpression)
-        logs.append(String(text.prefix(2000))); if logs.count > 300 { logs.removeFirst(logs.count - 300) }
+    private func releaseChildren() async {
+        stopping = true; connected = false; updateMonitoring()
+        let children = processes, directory = runDirectory
+        processes = []; runDirectory = nil; apiSecret = ""
+        await CoreChild.stopAll(children, directory: directory); flushLogs()
+    }
+    private func waitForCoreStarted() async throws {
+        let started = Date()
+        while Date().timeIntervalSince(started) < 20 {
+            try Task.checkCancellation()
+            if processes.contains(where: { !$0.isRunning }) { throw NavaError.message("A network engine failed to start. Check Diagnostics.") }
+            var request = apiRequest("version"); request.timeoutInterval = 0.5
+            do {
+                let (data, response) = try await apiSession.data(for: request)
+                if (response as? HTTPURLResponse)?.statusCode == 200,
+                   let result = try JSONSerialization.jsonObject(with: data) as? [String: Any], result["version"] is String { return }
+            } catch { if Task.isCancelled { throw CancellationError() } }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        throw NavaError.message("The network engine did not confirm startup. Check Diagnostics.")
+    }
+    private func apiRequest(_ path: String) -> URLRequest {
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(apiPort)/\(path)")!)
+        request.setValue("Bearer " + apiSecret, forHTTPHeaderField: "Authorization"); return request
+    }
+    private func scheduleLogFlush() {
+        guard logFlushTask == nil else { return }
+        logFlushTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.flushLogs(); self.logFlushTask = nil
+        }
+    }
+    func flushLogs() {
+        let batch = logBuffer.drain()
+        if !batch.isEmpty { logs = Array((logs + batch.map { LogLine(text: $0) }).suffix(400)) }
+    }
+    func clearLogs() { logBuffer.clear(); logs = [] }
+    func diagnosticsText() -> String {
+        flushLogs()
+        return "Nava \(version) | \(ProcessInfo.processInfo.operatingSystemVersionString)\nMode: Local HTTP / SOCKS5 proxy\nStatus: \(connected ? "Connected" : "Disconnected")\nProxy DNS default: \(proxyDNS)\n\n" + logs.map(\.text).joined(separator: "\n")
+    }
+    func exportLogs() {
+        let panel = NSSavePanel(); panel.nameFieldStringValue = "Nava-diagnostics.txt"
+        if panel.runModal() == .OK, let url = panel.url {
+            do { try diagnosticsText().write(to: url, atomically: true, encoding: .utf8); message = "Diagnostics exported. Review server addresses before sharing." }
+            catch { message = error.localizedDescription }
+        }
+    }
+    func setMonitoring(_ enabled: Bool) { monitoring = enabled; updateMonitoring() }
+    private func updateMonitoring() {
+        timer?.invalidate(); timer = nil
+        guard monitoring && connected && !stopping && !shuttingDown else { statsTask?.cancel(); return }
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.statsTask == nil else { return }
+                self.statsTask = Task { await self.updateStats(); self.statsTask = nil }
+            }
+        }
     }
     private func updateStats() async {
-        guard connected, !apiSecret.isEmpty else { return }
-        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(apiPort)/connections")!); request.setValue("Bearer " + apiSecret, forHTTPHeaderField: "Authorization"); request.timeoutInterval = 2
+        guard monitoring && connected && !apiSecret.isEmpty else { return }
+        let attempt = generation
         do {
-            let configuration = URLSessionConfiguration.ephemeral; configuration.connectionProxyDictionary = [:]
-            let session = URLSession(configuration: configuration); defer { session.invalidateAndCancel() }
-            let (data, _) = try await session.data(for: request)
-            if let value = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                downloaded = ByteCountFormatter.string(fromByteCount: (value["downloadTotal"] as? NSNumber)?.int64Value ?? 0, countStyle: .file)
-                uploaded = ByteCountFormatter.string(fromByteCount: (value["uploadTotal"] as? NSNumber)?.int64Value ?? 0, countStyle: .file)
-            }
+            struct Counters: Decodable { let downloadTotal: Int64; let uploadTotal: Int64 }
+            let (data, response) = try await apiSession.data(for: apiRequest("connections"))
+            guard (response as? HTTPURLResponse)?.statusCode == 200, attempt == generation, connected && monitoring && !Task.isCancelled else { return }
+            let value = try JSONDecoder().decode(Counters.self, from: data)
+            downloaded = ByteCountFormatter.string(fromByteCount: value.downloadTotal, countStyle: .file)
+            uploaded = ByteCountFormatter.string(fromByteCount: value.uploadTotal, countStyle: .file)
         } catch { /* A missed sample does not imply a broken proxy. */ }
     }
     func checkConnection() async {
-        guard connected, let proxyPort = Int(port) else { return }; checkResult = "Checking…"
+        guard connected, !busy, checkResult != "Checking…", let proxyPort = Int(port) else { return }; checkResult = "Checking…"
+        let attempt = generation
         let configuration = URLSessionConfiguration.ephemeral
         configuration.connectionProxyDictionary = ["HTTPEnable": 1, "HTTPProxy": "127.0.0.1", "HTTPPort": proxyPort, "HTTPSEnable": 1, "HTTPSProxy": "127.0.0.1", "HTTPSPort": proxyPort]
         configuration.timeoutIntervalForRequest = 12
         let session = URLSession(configuration: configuration); defer { session.invalidateAndCancel() }
         do {
             let (_, response) = try await session.data(from: URL(string: "https://www.gstatic.com/generate_204")!)
+            guard attempt == generation && connected else { return }
             guard (response as? HTTPURLResponse)?.statusCode == 204 else { throw NavaError.message("Unexpected connectivity response.") }
             checkResult = "Verified"; message = "HTTPS connectivity through the local proxy is verified."
-        } catch { checkResult = "Check failed"; message = error.localizedDescription }
+        } catch { if attempt == generation && connected { checkResult = "Check failed"; message = sanitizer.clean(error.localizedDescription) } }
+    }
+    func shutdown() async {
+        shuttingDown = true; await disconnect()
+        logFlushTask?.cancel(); logFlushTask = nil; apiSession.invalidateAndCancel()
     }
 }
 
 struct NavaView: View {
     @EnvironmentObject var model: NavaModel
+    @Environment(\.scenePhase) private var scenePhase
     @State private var page = 0
     private let mint = Color(red: 0.65, green: 0.95, blue: 0.80)
     var body: some View {
@@ -278,6 +342,12 @@ struct NavaView: View {
                 HStack(alignment: .top) { Image(systemName: "info.circle").foregroundStyle(mint); Text(model.message).font(.caption).textSelection(.enabled); Spacer(minLength: 0) }.padding(14).background(.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 12))
             }.padding(30)
         }.frame(minWidth: 920, minHeight: 640).background(Color(red: 0.051, green: 0.063, blue: 0.09)).preferredColorScheme(.dark)
+        .onAppear { model.setMonitoring(page == 0 && scenePhase == .active) }
+        .onDisappear { model.setMonitoring(false) }
+        .onChange(of: page) { _, value in model.setMonitoring(value == 0 && scenePhase == .active) }
+        .onChange(of: scenePhase) { _, value in model.setMonitoring(page == 0 && value == .active) }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didMiniaturizeNotification)) { _ in model.setMonitoring(false) }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didDeminiaturizeNotification)) { _ in model.setMonitoring(page == 0 && scenePhase == .active) }
         .sheet(isPresented: $model.showImport) {
             VStack(alignment: .leading, spacing: 16) {
                 Text("Import a connection").font(.title2.bold())
@@ -316,23 +386,37 @@ struct NavaView: View {
         }
     }
     private var diagnostics: some View {
-        VStack(alignment: .leading, spacing: 16) { HStack { Text("Engine events").font(.headline); Spacer(); Button("Clear") { model.logs = [] } }; Text("Credentials are redacted; server addresses may appear.").font(.caption).foregroundStyle(.secondary); ScrollView { Text(model.logs.isEmpty ? "No events yet. Connect to see engine activity." : model.logs.joined(separator: "\n")).font(.system(size: 11, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }.padding(18).background(.black.opacity(0.2), in: RoundedRectangle(cornerRadius: 12)) }
+        VStack(alignment: .leading, spacing: 16) {
+            HStack { Text("Engine events").font(.headline); Spacer(); Button("Export log") { model.exportLogs() }; Button("Clear") { model.clearLogs() } }
+            Text("Credentials are redacted; server addresses may appear. The newest 400 messages are retained.").font(.caption).foregroundStyle(.secondary)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 6) {
+                    if model.logs.isEmpty { Text("No events yet. Connect to see engine activity.") }
+                    ForEach(model.logs) { line in Text(line.text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+                }.font(.system(size: 11, design: .monospaced)).frame(maxWidth: .infinity, alignment: .leading)
+            }.padding(18).background(.black.opacity(0.2), in: RoundedRectangle(cornerRadius: 12))
+        }
     }
     private var settings: some View {
         VStack(alignment: .leading, spacing: 24) {
             GroupBox("Connection") { VStack(alignment: .leading, spacing: 12) { HStack { Text("Local HTTP / SOCKS5 port"); Spacer(); TextField("20808", text: $model.port).frame(width: 100).disabled(model.connected || model.busy) }; Text("Listens on loopback only. No system-wide proxy or TUN configuration is applied.").font(.caption).foregroundStyle(.secondary) }.padding(12) }
+            GroupBox("DNS") { VStack(alignment: .leading, spacing: 12) { Toggle("Use encrypted proxy DNS by default", isOn: $model.proxyDNS).disabled(model.connected || model.busy); Text("DNS sent to the engine follows this setting. Configure HTTP proxy or SOCKS5 with remote DNS in your app to avoid filtered local DNS answers.").font(.caption).foregroundStyle(.secondary) }.padding(12) }
             GroupBox("Privacy") { Text("Server credentials are stored in your macOS Keychain. No analytics, accounts, or automatic updates. No connection starts automatically.").frame(maxWidth: .infinity, alignment: .leading).padding(12) }
-            GroupBox("About Nava") { VStack(alignment: .leading, spacing: 12) { Text("Nava 1.0.0 · macOS preview").font(.headline); Text("The macOS preview supports local proxy mode. Windows per-app TUN routing is not available on macOS yet.").foregroundStyle(.secondary); Text("GPL-3.0-or-later · No warranty.").font(.caption); Button("Open licenses and source") { NSWorkspace.shared.open(Bridge.resources.appendingPathComponent("THIRD-PARTY-NOTICES.md")) } }.frame(maxWidth: .infinity, alignment: .leading).padding(12) }
+            GroupBox("About Nava") { VStack(alignment: .leading, spacing: 12) { Text("Nava \(model.version) · macOS").font(.headline); Text("The macOS preview supports local proxy mode. Windows per-app TUN routing is not available on macOS yet.").foregroundStyle(.secondary); Text("GPL-3.0-or-later · No warranty.").font(.caption); Button("Open licenses and source") { NSWorkspace.shared.open(Bridge.resources.appendingPathComponent("THIRD-PARTY-NOTICES.md")) } }.frame(maxWidth: .infinity, alignment: .leading).padding(12) }
         }
     }
 }
 
 final class NavaDelegate: NSObject, NSApplicationDelegate {
     var model: NavaModel?
+    private var terminating = false
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        MainActor.assumeIsolated { model?.disconnect() }; return .terminateNow
+        if terminating { return .terminateLater }; terminating = true
+        Task { @MainActor in await model?.shutdown(); sender.reply(toApplicationShouldTerminate: true) }
+        return .terminateLater
     }
 }
+#if !NAVA_TESTS
 @main struct NavaApplication: App {
     @NSApplicationDelegateAdaptor(NavaDelegate.self) var delegate
     @StateObject private var model = NavaModel()
@@ -341,8 +425,9 @@ final class NavaDelegate: NSObject, NSApplicationDelegate {
         MenuBarExtra("Nava", systemImage: "point.3.connected.trianglepath.dotted") {
             Text(model.connected ? "Connected" : "Disconnected")
             Button("Open Nava") { NSApp.activate(ignoringOtherApps: true); NSApp.windows.first(where: { $0.canBecomeMain })?.makeKeyAndOrderFront(nil) }
-            Button("Disconnect") { model.disconnect() }.disabled(!model.connected)
-            Divider(); Button("Quit Nava") { model.disconnect(); NSApp.terminate(nil) }
+            Button("Disconnect") { Task { await model.disconnect() } }.disabled(!model.connected || model.busy)
+            Divider(); Button("Quit Nava") { NSApp.terminate(nil) }
         }
     }
 }
+#endif

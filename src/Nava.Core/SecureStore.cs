@@ -64,6 +64,12 @@ public sealed class SecureStore
             Rules = root["rules"]?.Deserialize<List<DestinationRule>>() ?? [],
             Profiles = [], Subscriptions = []
         };
+        // Earlier versions always used proxy DNS in All traffic mode, regardless
+        // of the stored toggle. Preserve that behavior when enabling the toggle.
+        if ((root["version"]?.GetValue<int>() ?? 1) < 2 && state.Settings.RoutingMode == RoutingMode.All)
+            state.Settings.ProxyDns = true;
+        if (!Enum.IsDefined(state.Settings.RoutingMode) || !Enum.IsDefined(state.Settings.TunnelMode) || state.Settings.ProxyPort is < 1024 or > 65535)
+            throw new FormatException("Saved tunnel settings are invalid. Existing settings were kept.");
         foreach (var node in root["profiles"]?.AsArray() ?? [])
         {
             var profile = node?.Deserialize<ProxyProfile>() ?? throw new FormatException("Invalid saved profile.");
@@ -98,7 +104,7 @@ public sealed class SecureStore
             obj["protectedUrl"] = WindowsProtection.Protect(subscription.Url);
             subscriptions.Add(obj);
         }
-        var root = new JsonObject { ["version"] = 1, ["settings"] = JsonSerializer.SerializeToNode(state.Settings), ["apps"] = JsonSerializer.SerializeToNode(state.Apps),
+        var root = new JsonObject { ["version"] = 2, ["settings"] = JsonSerializer.SerializeToNode(state.Settings), ["apps"] = JsonSerializer.SerializeToNode(state.Apps),
             ["rules"] = JsonSerializer.SerializeToNode(state.Rules), ["profiles"] = profiles, ["subscriptions"] = subscriptions };
         var temporary = FilePath + ".tmp";
         File.WriteAllText(temporary, root.ToJsonString(ConfigurationBuilder.Pretty), new UTF8Encoding(false));

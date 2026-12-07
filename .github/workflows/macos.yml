@@ -1,6 +1,12 @@
 name: Build macOS DMG
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: Version shared by the Windows and macOS packages
+        required: true
+        default: '1.0.0-preview.4'
+        type: string
   push:
     tags: ['v*']
 permissions:
@@ -24,12 +30,15 @@ jobs:
           dotnet-version: '10.0.x'
       - name: Build and verify DMG
         shell: bash
-        run: bash scripts/build-macos.sh '${{ matrix.arch }}' 1.0.0-preview.1
+        env:
+          RELEASE_VERSION: ${{ inputs.version || github.ref_name }}
+        run: bash scripts/build-macos.sh '${{ matrix.arch }}' "${RELEASE_VERSION#v}"
       - uses: actions/upload-artifact@v4
         with:
           name: Nava-macos-${{ matrix.arch }}
           path: |
             dist/*.dmg
             dist/*.sha256
+            dist/*-tests.txt
           if-no-files-found: error
           retention-days: 14

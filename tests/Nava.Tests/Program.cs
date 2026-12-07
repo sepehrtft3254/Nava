@@ -6,6 +6,68 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Nava.Core;
 
+if (args is ["--tun-tests", var tunProjectRoot, var tunReport])
+{
+    Environment.ExitCode = await TunIntegrationTests.RunAsync(tunProjectRoot, tunReport);
+    return;
+}
+if (args is ["--dns-worker", var dnsWorkerHost])
+{
+    try
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+        var query = new List<byte> { 0x42, 0x42, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0 };
+        foreach (var label in dnsWorkerHost.Split('.')) { query.Add((byte)label.Length); query.AddRange(Encoding.ASCII.GetBytes(label)); }
+        query.AddRange(new byte[] { 0, 0, 1, 0, 1 });
+        using var client = new UdpClient();
+        await client.SendAsync(query.ToArray(), new IPEndPoint(IPAddress.Parse("172.29.192.2"), 53), timeout.Token);
+        var reply = (await client.ReceiveAsync(timeout.Token)).Buffer;
+        if (reply.Length < 12 || reply[0] != 0x42 || reply[1] != 0x42 || (reply[3] & 15) != 0 || reply[6] + reply[7] == 0) throw new IOException("DNS did not return an answer.");
+        Console.WriteLine("NAVA-DNS-PASS");
+    }
+    catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException) { Console.WriteLine("DNS-FAILED"); Environment.ExitCode = 17; }
+    return;
+}
+if (args is ["--udp-worker", var udpWorkerHost, var udpWorkerPort])
+{
+    try
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        using var client = new UdpClient();
+        await client.SendAsync(Encoding.ASCII.GetBytes("NAVA-TUN-UDP"), new IPEndPoint(IPAddress.Parse(udpWorkerHost), int.Parse(udpWorkerPort)), timeout.Token);
+        var packet = await client.ReceiveAsync(timeout.Token);
+        Console.WriteLine(Encoding.ASCII.GetString(packet.Buffer));
+    }
+    catch (Exception ex) when (ex is SocketException or OperationCanceledException) { Console.WriteLine("CONNECTION-REJECTED"); Environment.ExitCode = 17; }
+    return;
+}
+if (args is ["--http-worker", var workerUrl])
+{
+    try
+    {
+        using var client = new HttpClient(new SocketsHttpHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(8) };
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("Nava-Diagnostics/1.0");
+        Console.WriteLine(await client.GetStringAsync(workerUrl));
+    }
+    catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException) { Console.WriteLine("CONNECTION-REJECTED: " + ex.Message + " " + ex.InnerException?.Message); Environment.ExitCode = 17; }
+    return;
+}
+
+// Child-process fixture: opens the proxy port, then fails before full service startup.
+if (args.Length == 3 && args[1] == "-c" && args[0] is "check" or "run")
+{
+    if (args[0] == "check") return;
+    var fixture = JsonNode.Parse(await File.ReadAllTextAsync(args[2]))!;
+    var port = fixture["inbounds"]![0]!["listen_port"]!.GetValue<int>();
+    using var listener = new TcpListener(IPAddress.Loopback, port);
+    listener.Start();
+    Console.WriteLine("INFO inbound/mixed[mixed-in]: tcp server started");
+    if (fixture["outbounds"]![0]?["test_fixture"]?.ToString() == "hang") { await Task.Delay(TimeSpan.FromMinutes(1)); return; }
+    await Task.Delay(300);
+    Console.WriteLine("FATAL start service: start inbound/tun[tun-in]: configure tun interface: set ipv6 address: Element not found.");
+    return;
+}
+
 var projectRoot = args.Length > 0 ? Path.GetFullPath(args[0]) : Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../"));
 var testRoot = Path.Combine(Path.GetTempPath(), "Nava-Tests-" + Guid.NewGuid().ToString("N"));
 Directory.CreateDirectory(testRoot);
@@ -96,6 +158,24 @@ await Test("Exclude-selected and global modes route correctly", () => Sync(() =>
     Check(config["route"]!["final"]!.ToString() == "proxy" && appRule!["outbound"]!.ToString() == "direct", "Exclusion policy reversed.");
     Check(Build(Vless(), RoutingMode.All)["route"]!["final"]!.ToString() == "proxy", "Global final is incorrect.");
 }));
+await Test("IPv4-only TUN fallback preserves app routing and DNS policy", async () =>
+{
+    var result = ConfigurationBuilder.Build(Vless(), new(), AppState.DefaultApps(), [], new(20808, 20809, 20810), enableTunIpv6: false);
+    var config = JsonNode.Parse(result.SingBox)!;
+    var tun = config["inbounds"]!.AsArray().Single(x => x?["type"]?.ToString() == "tun")!;
+    Check(tun["address"]!.AsArray().Count == 1 && tun["address"]![0]!.ToString() == "172.29.192.1/30", "Fallback still configures an IPv6 address.");
+    Check(tun["route_address"]!.AsArray().Count == 4 && tun["route_address"]!.AsArray().All(x => !x!.ToString().Contains(':')), "IPv4 fallback still installs IPv6 routes.");
+    Check(config["route"]!["final"]!.ToString() == "direct", "Fallback changes unselected traffic routing.");
+    Check(config["route"]!["rules"]!.AsArray().Any(x => x?["process_name"]?.ToJsonString().Contains("Discord.exe") == true && x?["outbound"]?.ToString() == "proxy"), "Fallback loses selected apps.");
+    Check(config["dns"]!["final"]!.ToString() == "dns-direct", "Fallback changes split DNS.");
+    var path = Path.Combine(testRoot, "ipv4-tun.json");
+    await File.WriteAllTextAsync(path, result.SingBox);
+    using var process = Process.Start(new ProcessStartInfo(bundle.SingBox) { ArgumentList = { "check", "-c", path }, UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true })!;
+    var output = process.StandardOutput.ReadToEndAsync();
+    var error = process.StandardError.ReadToEndAsync();
+    await process.WaitForExitAsync();
+    Check(process.ExitCode == 0, "Core rejected IPv4-only TUN: " + await output + await error);
+});
 await Test("Name and path app matchers are separate OR rules", () => Sync(() =>
 {
     var config = Build(Vless(), apps: [new() { Name = "Discord", Match = "Discord.exe", Enabled = true }, new() { Name = "App", Match = @"C:\Apps\App.exe", IsPath = true, Enabled = true }]);
@@ -130,6 +210,55 @@ await Test("Split DNS keeps other apps direct and bootstrap avoids loops", () =>
     Check(config["dns"]!["rules"]!.AsArray().Any(x => x?["domain"]?.ToJsonString().Contains("proxy.example.com") == true && x?["server"]?.ToString() == "dns-direct"), "Bootstrap rule missing.");
     Check(config["dns"]!["rules"]!.AsArray().Any(x => x?["domain_suffix"]?.ToJsonString().Contains("discord.media") == true && x?["server"]?.ToString() == "dns-proxy"), "Discord DNS missing.");
 }));
+await Test("Split modes preserve system DNS even with a saved global DNS setting", async () =>
+{
+    foreach (var route in new[] { RoutingMode.OnlySelected, RoutingMode.ExceptSelected })
+    {
+        var config = JsonNode.Parse(ConfigurationBuilder.Build(Vless(), new() { RoutingMode = route, ProxyDns = true }, AppState.DefaultApps(), [], new(20808, 20809, 20810)).SingBox)!;
+        Check(config["dns"]!["final"]!.ToString() == "dns-direct", "Shared DNS depends on proxy health.");
+        Check(config["dns"]!["servers"]!.AsArray().Single(x => x?["tag"]?.ToString() == "dns-direct")!["type"]!.ToString() == "local", "Direct DNS ignores the existing Windows network.");
+        Check(!config["inbounds"]!.AsArray().Single(x => x?["type"]?.ToString() == "tun")!["strict_route"]!.GetValue<bool>(), "Split mode installs global strict routing restrictions.");
+        Check(!config["route"]!["rules"]!.AsArray().Any(x => x?["action"]?.ToString() == "sniff"), "App-only traffic still pays a payload-sniff cost.");
+        var file = Path.Combine(testRoot, "split-dns-" + route + ".json");
+        await File.WriteAllTextAsync(file, config.ToJsonString());
+        await Validate(bundle.SingBox, ["check", "-c", file]);
+    }
+});
+await Test("Empty process names and invalid routing settings cannot create an accidental global tunnel", () => Sync(() =>
+{
+    foreach (var settings in new[] { new AppSettings(), new AppSettings { RoutingMode = (RoutingMode)99 }, new AppSettings { TunnelMode = (TunnelMode)99 } })
+    {
+        var rejected = false;
+        try { ConfigurationBuilder.Build(Vless(), settings, [new() { Enabled = true, Match = "   " }], [], new(20808, 20809, 20810)); }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException) { rejected = true; }
+        Check(rejected, "Invalid routing was accepted.");
+    }
+}));
+await Test("TUN direct traffic retains the existing Windows egress without rebinding the proxy", async () =>
+{
+    var profile = ShareLinkParser.ParseLink("socks5://127.0.0.1:1080");
+    var config = JsonNode.Parse(ConfigurationBuilder.Build(profile, new(), AppState.DefaultApps(), [], new(20808, 20809, 20810), directInterface: "Existing VPN").SingBox)!;
+    var outbounds = config["outbounds"]!.AsArray();
+    Check(outbounds.Single(x => x?["tag"]?.ToString() == "direct")!["bind_interface"]!.ToString() == "Existing VPN", "Direct traffic ignores the previous internet interface.");
+    Check(outbounds.Single(x => x?["tag"]?.ToString() == "proxy")!["bind_interface"] is null, "Proxy transport was rebound to the direct application's interface.");
+    var file = Path.Combine(testRoot, "existing-egress.json");
+    await File.WriteAllTextAsync(file, config.ToJsonString());
+    await Validate(bundle.SingBox, ["check", "-c", file]);
+    var local = JsonNode.Parse(ConfigurationBuilder.Build(profile, new() { TunnelMode = TunnelMode.LocalProxy, RoutingMode = RoutingMode.All }, [], [], new(20808, 20809, 20810), directInterface: "Existing VPN").SingBox)!;
+    Check(local["outbounds"]!.AsArray().All(x => x?["bind_interface"] is null), "Local proxy should retain normal interface detection.");
+});
+await Test("Log burst buffer bounds memory with concurrent producers and preserves its newest messages", async () =>
+{
+    var buffer = new BoundedLogBuffer(40);
+    await Task.WhenAll(Enumerable.Range(0, 8).Select(index => Task.Run(() => { for (var line = 0; line < 2000; line++) buffer.Write($"{index}:{line}"); })));
+    buffer.Write("LAST-MESSAGE");
+    var batch = buffer.Drain();
+    Check(batch.Length == 40 && batch[^1] == "LAST-MESSAGE", "Log burst exceeded capacity or lost the newest message.");
+    Check(batch[0].Contains("omitted") && !buffer.HasPending && buffer.Drain().Length == 0, "Omission report or drain state is incorrect.");
+    buffer.Write(new string('x', 100000));
+    Check(buffer.Drain().Single().Length <= 1601, "A single log message can grow without limit.");
+    buffer.Write("clear me"); buffer.Clear(); Check(!buffer.HasPending, "Clear leaves queued logs.");
+});
 await Test("Xray endpoint pin preserves TLS SNI", () => Sync(() =>
 {
     var result = ConfigurationBuilder.Build(Vless("security=tls&type=ws&sni=sni.example.com"), new(), AppState.DefaultApps(), [], new(20808, 20809, 20810), "203.0.113.1");
@@ -161,6 +290,19 @@ await Test("Windows DPAPI encrypted persistence round trip", () => Sync(() =>
     var loaded = store.Load();
     Check(loaded.Profiles[0].Source == profile.Source && loaded.Subscriptions[0].Url == state.Subscriptions[0].Url, "DPAPI round trip failed.");
     store.Save(state); Check(File.Exists(store.FilePath + ".bak"), "Backup missing.");
+}));
+await Test("Settings migration retains global proxy DNS and explicit new DNS preferences", () => Sync(() =>
+{
+    var store = new SecureStore(Path.Combine(testRoot, "settings-migration"));
+    Directory.CreateDirectory(store.DirectoryPath);
+    File.WriteAllText(store.FilePath, "{\"version\":1,\"settings\":{\"RoutingMode\":2,\"ProxyDns\":false}}");
+    var migrated = store.Load();
+    Check(migrated.Settings.ProxyDns, "Old All traffic mode lost its proxy DNS policy.");
+    migrated.Settings.ProxyDns = false; store.Save(migrated);
+    Check(!store.Load().Settings.ProxyDns, "An explicit new DNS preference was overwritten by migration.");
+    File.WriteAllText(store.FilePath, "{\"version\":2,\"settings\":{\"RoutingMode\":99}}");
+    var rejected = false; try { store.Load(); } catch (FormatException) { rejected = true; }
+    Check(rejected && File.ReadAllText(store.FilePath).Contains("99"), "Invalid routing settings were overwritten or accepted.");
 }));
 await Test("Log sanitizer strips credentials, UUIDs and private links", () => Sync(() =>
 {
@@ -232,6 +374,50 @@ async Task Validate(string exe, string[] parameters)
     Check(process.ExitCode == 0, new LogSanitizer().Clean(result));
 }
 
+await Test("Opening a proxy port before fatal startup never reports connected", async () =>
+{
+    var executable = Path.Combine(AppContext.BaseDirectory, "Nava.Tests.exe");
+    var fixtureManifest = Path.Combine(AppContext.BaseDirectory, "manifest.json");
+    var fixtureHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(await File.ReadAllBytesAsync(executable)));
+    await File.WriteAllTextAsync(fixtureManifest, JsonSerializer.Serialize(new[] { new { file = "Nava.Tests.exe", sha256 = fixtureHash } }));
+    var dataRoot = Path.Combine(testRoot, "failed-startup");
+    using var runtime = new CoreRuntime(new(executable, executable, executable), dataRoot);
+    var logs = new List<string>();
+    runtime.Log += message => { lock (logs) logs.Add(message); };
+    var unexpected = false;
+    runtime.UnexpectedExit += _ => unexpected = true;
+    var rejected = false;
+    var port = CoreRuntime.FreePort();
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+    try
+    {
+        await runtime.StartAsync(ShareLinkParser.ParseLink("socks5://127.0.0.1:1080"), new() { TunnelMode = TunnelMode.LocalProxy, RoutingMode = RoutingMode.All, ProxyPort = port }, [], [], timeout.Token);
+    }
+    catch (InvalidOperationException ex) { rejected = ex.Message.Contains("set ipv6 address:"); }
+    Check(rejected && !runtime.IsRunning && runtime.ConnectedAt is null, "Failed startup was reported as connected.");
+    Check(!unexpected, "Startup failure was incorrectly reported as a disconnect after connecting.");
+    lock (logs) Check(!logs.Any(x => x.StartsWith("Local HTTP / SOCKS5 proxy listening")), "Success message appeared before service startup.");
+    Check(CoreRuntime.IsPortAvailable(port), "Failed startup leaked the proxy port.");
+    Check(Directory.GetDirectories(Path.Combine(dataRoot, "runtime")).Length == 0, "Failed startup left runtime credentials.");
+});
+await Test("Cancelling partial core startup releases processes, ports and runtime files", async () =>
+{
+    var executable = Path.Combine(AppContext.BaseDirectory, "Nava.Tests.exe");
+    var dataRoot = Path.Combine(testRoot, "cancelled-startup");
+    using var runtime = new CoreRuntime(new(executable, executable, executable), dataRoot);
+    var partialStartup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    runtime.Log += line => { if (line.Contains("tcp server started")) partialStartup.TrySetResult(); };
+    using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+    var port = CoreRuntime.FreePort();
+    var profile = new ProxyProfile { Host = "127.0.0.1", Port = 1080, Engine = ProxyEngine.SingBox, OutboundJson = "{\"type\":\"direct\",\"test_fixture\":\"hang\"}" };
+    var start = runtime.StartAsync(profile, new() { TunnelMode = TunnelMode.LocalProxy, RoutingMode = RoutingMode.All, ProxyPort = port }, [], [], cancellation.Token);
+    await partialStartup.Task.WaitAsync(cancellation.Token);
+    cancellation.Cancel();
+    var cancelled = false;
+    try { await start; } catch (OperationCanceledException) { cancelled = true; }
+    Check(cancelled && !runtime.IsRunning && CoreRuntime.IsPortAvailable(port), "Cancelled startup retained a core or listener.");
+    Check(Directory.GetDirectories(Path.Combine(dataRoot, "runtime")).Length == 0, "Cancelled startup retained runtime files.");
+});
 await Test("End-to-end local proxy reaches HTTP target and cleans up", async () =>
 {
     using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(25));
@@ -253,9 +439,90 @@ await Test("End-to-end local proxy reaches HTTP target and cleans up", async () 
     var body = await http.GetStringAsync($"http://127.0.0.1:{targetPort}/", timeout.Token);
     Check(body == "NAVA-PASS", "HTTP target was not reached through the core.");
     await targetTask;
+    Check(await runtime.GetStatsAsync(timeout.Token) is not null, "Lightweight statistics parsing failed.");
+    var duplicateRejected = false;
+    try { await runtime.StartAsync(profile, new() { TunnelMode = TunnelMode.LocalProxy, RoutingMode = RoutingMode.All, ProxyPort = proxyPort }, [], [], timeout.Token); }
+    catch (InvalidOperationException) { duplicateRejected = true; }
+    Check(duplicateRejected && runtime.IsRunning, "A duplicate Connect stopped the existing connection.");
     await runtime.StopAsync();
     Check(CoreRuntime.IsPortAvailable(proxyPort), "Proxy port was not released.");
     Check(!Directory.Exists(Path.Combine(testRoot, "e2e-direct", "runtime")) || Directory.GetDirectories(Path.Combine(testRoot, "e2e-direct", "runtime")).Length == 0, "Runtime credentials were not deleted.");
+});
+
+foreach (var routingMode in new[] { RoutingMode.OnlySelected, RoutingMode.ExceptSelected })
+foreach (var matchPath in new[] { false, true })
+await Test($"Real process routing: {routingMode}, {(matchPath ? "executable path" : "process name")}, dead proxy leaves direct app online", async () =>
+{
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+    using var target = new TcpListener(IPAddress.Loopback, 0); target.Start();
+    var targetPort = ((IPEndPoint)target.LocalEndpoint).Port;
+    var inboundPort = CoreRuntime.FreePort(targetPort);
+    var deadProxyPort = CoreRuntime.FreePort(targetPort, inboundPort);
+    var proxyPort = CoreRuntime.FreePort(targetPort, inboundPort, deadProxyPort);
+    var bridgePort = CoreRuntime.FreePort(targetPort, inboundPort, deadProxyPort, proxyPort);
+    var ports = new RuntimePorts(proxyPort, bridgePort, CoreRuntime.FreePort(targetPort, inboundPort, deadProxyPort, proxyPort, bridgePort));
+    var executable = Path.Combine(AppContext.BaseDirectory, "Nava.Tests.exe");
+    var unselectedExecutable = Path.Combine(AppContext.BaseDirectory, "Nava.Unselected.exe");
+    File.Copy(executable, unselectedExecutable, true);
+    var profile = ShareLinkParser.ParseLink($"socks5://127.0.0.1:{deadProxyPort}");
+    var config = JsonNode.Parse(ConfigurationBuilder.Build(profile, new() { RoutingMode = routingMode, BypassLan = false },
+        [new() { Name = "Selected test process", Match = matchPath ? executable.ToUpperInvariant() : "NAVA.TESTS.EXE", IsPath = matchPath, Enabled = true }], [], ports).SingBox)!;
+    // Use a loopback direct listener with the TUN tag to exercise the exact route
+    // rules and Windows process lookup without altering the host's route table.
+    config["inbounds"] = new JsonArray(new JsonObject { ["type"] = "direct", ["tag"] = "tun-in", ["listen"] = "127.0.0.1", ["listen_port"] = inboundPort, ["override_address"] = "127.0.0.1", ["override_port"] = targetPort });
+    var configPath = Path.Combine(testRoot, $"process-{routingMode}-{matchPath}.json");
+    await File.WriteAllTextAsync(configPath, config.ToJsonString());
+    using var core = new Process { StartInfo = new(bundle.SingBox) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, ArgumentList = { "run", "-c", configPath } } };
+    core.Start(); var output = core.StandardOutput.ReadToEndAsync(); var error = core.StandardError.ReadToEndAsync();
+    try
+    {
+        for (var attempt = 0; attempt < 80 && CoreRuntime.IsPortAvailable(inboundPort); attempt++) await Task.Delay(50, timeout.Token);
+        Check(!core.HasExited, "Routing fixture core exited.");
+        var targetTask = Task.Run(async () =>
+        {
+            // Port probes can create empty forwarded connections; serve a real request.
+            while (true)
+            {
+                using var peer = await target.AcceptTcpClientAsync(timeout.Token);
+                await using var stream = peer.GetStream();
+                try { await ReadHeaders(stream, timeout.Token); } catch (IOException) { continue; }
+                await stream.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nNAVA-DIRECT"), timeout.Token);
+                break;
+            }
+        }, timeout.Token);
+        foreach (var selected in new[] { true, false })
+        {
+            using var worker = new Process { StartInfo = new(selected ? executable : unselectedExecutable) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, ArgumentList = { "--http-worker", $"http://127.0.0.1:{inboundPort}/" } } };
+            worker.Start(); var workerOutput = worker.StandardOutput.ReadToEndAsync(); var workerError = worker.StandardError.ReadToEndAsync();
+            await worker.WaitForExitAsync(timeout.Token);
+            var body = await workerOutput;
+            var shouldBeDirect = routingMode == RoutingMode.OnlySelected ? !selected : selected;
+            Check(shouldBeDirect ? worker.ExitCode == 0 && body.Contains("NAVA-DIRECT") : worker.ExitCode == 17,
+                $"{(selected ? "Selected" : "Unselected")} process used the wrong route: {worker.ExitCode} {body} {await workerError}");
+        }
+        await targetTask;
+    }
+    finally { if (!core.HasExited) core.Kill(true); await core.WaitForExitAsync(); var coreText = await output + await error; if (core.ExitCode != 0 && !timeout.IsCancellationRequested && coreText.Contains("FATAL")) Console.WriteLine(new LogSanitizer().Clean(coreText)); }
+});
+
+await Test("Unexpected core exit releases runtime state without a UI listener", async () =>
+{
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+    var profile = new ProxyProfile { Host = "127.0.0.1", Port = 1080, Protocol = "direct", Engine = ProxyEngine.SingBox, OutboundJson = "{\"type\":\"direct\"}" };
+    var port = CoreRuntime.FreePort();
+    using var runtime = new CoreRuntime(bundle, Path.Combine(testRoot, "unexpected-exit"));
+    var exited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    runtime.UnexpectedExit += _ => exited.TrySetResult();
+    await runtime.StartAsync(profile, new() { TunnelMode = TunnelMode.LocalProxy, RoutingMode = RoutingMode.All, ProxyPort = port }, [], [], timeout.Token);
+    var processes = (System.Collections.IEnumerable)typeof(CoreRuntime).GetField("_processes", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(runtime)!;
+    var native = processes.Cast<object>().Single();
+    var process = (Process)native.GetType().GetField("_process", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(native)!;
+    process.Kill(true);
+    await exited.Task.WaitAsync(timeout.Token);
+    Check(!runtime.IsRunning && runtime.ConnectedAt is null && CoreRuntime.IsPortAvailable(port), "Unexpected exit left active connection state or listeners.");
+    await runtime.StartAsync(profile, new() { TunnelMode = TunnelMode.LocalProxy, RoutingMode = RoutingMode.All, ProxyPort = port }, [], [], timeout.Token);
+    Check(runtime.IsRunning, "Runtime could not reconnect after core failure.");
+    await runtime.StopAsync();
 });
 
 await Test("Xray VMess -> sing-box bridge -> HTTP target", async () =>

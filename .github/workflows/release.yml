@@ -2,6 +2,11 @@ name: Assemble preview release
 on:
   workflow_dispatch:
     inputs:
+      version:
+        description: Shared Windows and macOS release version
+        required: true
+        default: '1.0.0-preview.4'
+        type: string
       macos_run:
         description: Successful Build macOS DMG run ID
         required: true
@@ -26,9 +31,16 @@ jobs:
         run: |
           dotnet run --project tests/Nava.Tests/Nava.Tests.csproj -c Release
           if ($LASTEXITCODE -ne 0) { throw 'Tests failed' }
+      - name: Test Windows Diagnostics under log load
+        shell: pwsh
+        run: |
+          dotnet run --project tests/Nava.App.Tests/Nava.App.Tests.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { throw 'Diagnostics UI tests failed' }
       - name: Build portable package and source
         shell: pwsh
-        run: ./scripts/Build.ps1
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: ./scripts/Build.ps1 -Version $env:RELEASE_VERSION
       - name: Download verified macOS packages
         uses: actions/download-artifact@v4
         with:
@@ -37,22 +49,37 @@ jobs:
           pattern: Nava-macos-*
           path: dist
           merge-multiple: true
+      - name: Require macOS builds from this source commit
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MACOS_RUN: ${{ inputs.macos_run }}
+        run: |
+          $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:MACOS_RUN" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $run.conclusion -ne 'success' -or $run.head_sha -ne $env:GITHUB_SHA -or $run.name -ne 'Build macOS DMG') { throw 'macOS artifacts must pass on the same source commit as this release.' }
       - name: Verify and attach release files
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
           foreach ($arch in @('arm64', 'x64')) {
-            $name = "Nava-1.0.0-preview.1-macos-$arch"
+            $name = "Nava-$env:RELEASE_VERSION-macos-$arch"
             $expected = ((Get-Content "dist/$name.sha256") -split '\s+')[0]
             if ((Get-FileHash "dist/$name.dmg" -Algorithm SHA256).Hash -ne $expected) { throw "DMG checksum mismatch: $arch" }
           }
           $files = @(Get-ChildItem dist -File | Where-Object { $_.Extension -in @('.zip', '.dmg') -or $_.Name -like '*.tar.gz' })
           $sums = $files | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name }
           [IO.File]::WriteAllLines((Join-Path $PWD 'dist/SHA256SUMS.txt'), [string[]]$sums, [Text.UTF8Encoding]::new($false))
-          $assets = @(Get-ChildItem dist -File | ForEach-Object FullName)
-          gh release upload v1.0.0-preview.1 @assets --clobber --repo $env:GITHUB_REPOSITORY
+          $assets = @(Get-ChildItem dist -File | Where-Object { $_.Extension -in @('.zip', '.dmg', '.sha256') -or $_.Name -like '*.tar.gz' -or $_.Name -eq 'SHA256SUMS.txt' } | ForEach-Object FullName)
+          $tag = "v$env:RELEASE_VERSION"
+          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "Nava $env:RELEASE_VERSION" --prerelease --draft --notes-file RELEASE-NOTES.md
+            if ($LASTEXITCODE -ne 0) { throw 'Draft release creation failed' }
+          }
+          gh release upload $tag @assets --clobber --repo $env:GITHUB_REPOSITORY
           if ($LASTEXITCODE -ne 0) { throw 'Release asset upload failed' }
       - uses: actions/upload-artifact@v4
         with:

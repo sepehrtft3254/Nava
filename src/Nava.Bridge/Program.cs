@@ -14,7 +14,7 @@ try
     else if (request.Action == "build")
     {
         var server = request.Server ?? throw new FormatException("Choose a server.");
-        var settings = new AppSettings { TunnelMode = TunnelMode.LocalProxy, RoutingMode = RoutingMode.All, ProxyPort = request.ProxyPort, BypassLan = true };
+        var settings = new AppSettings { TunnelMode = TunnelMode.LocalProxy, RoutingMode = RoutingMode.All, ProxyPort = request.ProxyPort, BypassLan = true, ProxyDns = request.ProxyDns };
         var config = ConfigurationBuilder.Build(server.ToProfile(), settings, [], [], new(request.ProxyPort, request.BridgePort, request.ApiPort));
         Console.WriteLine(JsonSerializer.Serialize(new { singBox = config.SingBox, xray = config.Xray, apiSecret = config.ApiSecret }, options));
     }
@@ -26,7 +26,7 @@ catch (Exception ex) when (ex is FormatException or ArgumentException or Invalid
     Environment.ExitCode = 1;
 }
 
-internal sealed record BridgeRequest(string Action, string? Text, Server? Server, int ProxyPort = 20808, int BridgePort = 20809, int ApiPort = 20810);
+internal sealed record BridgeRequest(string Action, string? Text, Server? Server, int ProxyPort = 20808, int BridgePort = 20809, int ApiPort = 20810, bool ProxyDns = true);
 internal sealed record Server(Guid Id, string Name, string Protocol, string Host, int Port, string Transport, string Security, ProxyEngine Engine, string Outbound)
 {
     public static Server FromProfile(ProxyProfile profile) => new(profile.Id, profile.Name, profile.Protocol, profile.Host, profile.Port, profile.Transport, profile.Security, profile.Engine, profile.OutboundJson);

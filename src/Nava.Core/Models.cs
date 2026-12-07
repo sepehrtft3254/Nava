@@ -83,7 +83,7 @@ public sealed class AppSettings
     public RoutingMode RoutingMode { get; set; } = RoutingMode.OnlySelected;
     public int ProxyPort { get; set; } = 20808;
     public bool BypassLan { get; set; } = true;
-    public bool ProxyDns { get; set; }
+    public bool ProxyDns { get; set; } = true;
     public bool MinimizeToTray { get; set; } = true;
     public Guid? SelectedProfileId { get; set; }
 }

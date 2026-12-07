@@ -1,8 +1,11 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
+using System.Collections.Specialized;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Threading;
 using Microsoft.Win32;
 using Nava.Core;
 using MessageBox = System.Windows.MessageBox;
@@ -15,6 +18,12 @@ public partial class MainWindow : Window
     private readonly System.Windows.Forms.NotifyIcon _tray;
     private bool _exiting;
     private bool _trayNoticeShown;
+    private bool _shutdownComplete;
+    private Task? _shutdownTask;
+    private DispatcherOperation? _logScroll;
+    private ScrollViewer? _logViewer;
+    private bool _followLogs = true;
+    private int _pageIndex;
     public MainWindow(MainViewModel viewModel)
     {
         _viewModel = viewModel;
@@ -40,8 +49,34 @@ public partial class MainWindow : Window
         {
             if (args.PropertyName == nameof(MainViewModel.Status)) _tray.Text = "Nava · " + _viewModel.Status;
         };
-        _viewModel.Logs.CollectionChanged += (_, _) => { if (LogList.Items.Count > 0) LogList.ScrollIntoView(LogList.Items[^1]); };
+        _viewModel.Logs.CollectionChanged += LogsChanged;
+        LogList.IsVisibleChanged += (_, _) => { if (LogList.IsVisible) ScheduleLogScroll(); };
+        LogList.AddHandler(ScrollViewer.ScrollChangedEvent, new ScrollChangedEventHandler((_, args) =>
+        {
+            if (args.ExtentHeightChange == 0 && args.VerticalChange != 0 && args.OriginalSource is ScrollViewer viewer)
+                _followLogs = viewer.VerticalOffset >= viewer.ScrollableHeight - 20;
+        }));
+        IsVisibleChanged += (_, _) => UpdateMonitoring();
     }
+    private void LogsChanged(object? sender, NotifyCollectionChangedEventArgs args) => ScheduleLogScroll();
+    private void ScheduleLogScroll()
+    {
+        if (_exiting || !LogList.IsVisible || !_followLogs || _logScroll?.Status == DispatcherOperationStatus.Pending) return;
+        _logScroll = Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle, () =>
+        {
+            if (_exiting || !LogList.IsVisible || !_followLogs) return;
+            _logViewer ??= FindScrollViewer(LogList);
+            _logViewer?.ScrollToEnd();
+        });
+    }
+    private static ScrollViewer? FindScrollViewer(DependencyObject parent)
+    {
+        if (parent is ScrollViewer viewer) return viewer;
+        for (var index = 0; index < VisualTreeHelper.GetChildrenCount(parent); index++)
+            if (FindScrollViewer(VisualTreeHelper.GetChild(parent, index)) is { } child) return child;
+        return null;
+    }
+    private void UpdateMonitoring() => _viewModel.SetMonitoring(IsVisible && WindowState != WindowState.Minimized && _pageIndex == 0 && !_exiting);
     private void Restore() { Show(); WindowState = WindowState.Normal; Activate(); }
     private void Window_SourceInitialized(object? sender, EventArgs e) => App.DarkTitleBar(this);
     private async void Window_Loaded(object sender, RoutedEventArgs e) => await _viewModel.InitializeAsync();
@@ -49,6 +84,8 @@ public partial class MainWindow : Window
     {
         if (Pages is null || sender is not RadioButton { Tag: string tag } || !int.TryParse(tag, out var index)) return;
         for (var page = 0; page < Pages.Children.Count; page++) Pages.Children[page].Visibility = page == index ? Visibility.Visible : Visibility.Collapsed;
+        _pageIndex = index;
+        UpdateMonitoring();
         var titles = new[] { "Connection overview", "Your servers", "Split tunneling", "Destination rules", "Diagnostics", "Settings" };
         var subtitles = new[] { "A quieter connection. Built around you.", "Your servers and subscriptions, in one place.", "Choose exactly what goes through the tunnel.", "Fine-tune domains and IP addresses.", "Real events. Clear answers.", "Small details. A better experience." };
         PageTitle.Text = titles[index]; PageSubtitle.Text = subtitles[index];
@@ -104,7 +141,7 @@ public partial class MainWindow : Window
         }
     }
     private void OpenDataFolder(object sender, RoutedEventArgs e) { Directory.CreateDirectory(_viewModel.DataDirectory); Process.Start(new ProcessStartInfo("explorer.exe") { ArgumentList = { _viewModel.DataDirectory }, UseShellExecute = true }); }
-    private void Window_StateChanged(object? sender, EventArgs e) { if (WindowState == WindowState.Minimized && _viewModel.MinimizeToTray) Hide(); }
+    private void Window_StateChanged(object? sender, EventArgs e) { if (WindowState == WindowState.Minimized && _viewModel.MinimizeToTray) Hide(); UpdateMonitoring(); }
     private void Window_Closing(object? sender, CancelEventArgs e)
     {
         if (!_exiting && _viewModel.MinimizeToTray)
@@ -113,7 +150,25 @@ public partial class MainWindow : Window
             if (!_trayNoticeShown) { _tray.ShowBalloonTip(3000, "Nava is in your tray", "Open Nava or choose Exit from its tray icon.", System.Windows.Forms.ToolTipIcon.Info); _trayNoticeShown = true; }
             return;
         }
-        _viewModel.Dispose(); _tray.Visible = false; _tray.Dispose();
+        if (_shutdownComplete) return;
+        e.Cancel = true;
+        _ = ExitAsync();
+    }
+    public Task ExitAsync() => _shutdownTask ??= ShutdownAsync();
+    private async Task ShutdownAsync()
+    {
+        _exiting = true;
+        UpdateMonitoring();
+        _viewModel.Logs.CollectionChanged -= LogsChanged;
+        _logScroll?.Abort();
+        IsEnabled = false;
+        try { await _viewModel.DisposeAsync(); }
+        finally
+        {
+            _tray.Visible = false; _tray.Dispose();
+            _shutdownComplete = true;
+            Close();
+        }
     }
     private void Elevate()
     {

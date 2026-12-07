@@ -4,6 +4,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Media;
@@ -19,7 +20,7 @@ public sealed class RelayCommand(Action execute, Func<bool>? canExecute = null) 
     public void Execute(object? parameter) => execute();
 }
 
-public sealed class MainViewModel : ObservableObject, IDisposable
+public sealed class MainViewModel : ObservableObject, IDisposable, IAsyncDisposable
 {
     private readonly SecureStore _store;
     private readonly AppState _state;
@@ -27,6 +28,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private readonly SubscriptionClient _subscriptions = new();
     private readonly DispatcherTimer _saveTimer;
     private readonly DispatcherTimer _statsTimer;
+    private readonly DispatcherTimer _logTimer;
+    private readonly Dispatcher _dispatcher = System.Windows.Application.Current.Dispatcher;
+    private readonly BoundedLogBuffer _pendingLogs = new();
+    private readonly CancellationTokenSource _lifetime = new();
+    private int _logFlushScheduled;
+    private bool _monitoring;
     private readonly Queue<double> _history = new(60);
     private readonly Queue<double> _uploadHistory = new(60);
     private CancellationTokenSource? _operation;
@@ -37,7 +44,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private bool _connected;
     private bool _checking;
     private bool _statsBusy;
-    private bool _disposed;
+    private volatile bool _disposed;
     private string _notification = "Welcome to Nava. Import a server link to get started.";
     private string _status = "Disconnected";
     private string _checkResult = "Not checked";
@@ -61,7 +68,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public ObservableCollection<AppRule> Apps { get; }
     public ObservableCollection<DestinationRule> Rules { get; }
     public ObservableCollection<Subscription> Subscriptions { get; }
-    public ObservableCollection<string> Logs { get; } = [];
+    public LogCollection Logs { get; } = [];
     public IReadOnlyList<string> RoutingModes { get; } = ["Only selected apps", "Everything except selected apps", "All traffic"];
     public IReadOnlyList<string> TunnelModes { get; } = ["TUN · per-app routing", "Local HTTP / SOCKS5 proxy"];
     public IReadOnlyList<string> RuleKinds { get; } = ["Domain + subdomains", "Exact domain", "IP / CIDR"];
@@ -84,13 +91,20 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         Profiles = new(state.Profiles); Apps = new(state.Apps); Rules = new(state.Rules); Subscriptions = new(state.Subscriptions);
         _selectedProfile = Profiles.FirstOrDefault(x => x.Id == state.Settings.SelectedProfileId) ?? Profiles.FirstOrDefault();
         _runtime = new(CoreRuntime.LocateBundle(AppContext.BaseDirectory), store.DirectoryPath);
-        _runtime.Log += text => OnUi(() => AddLog(text));
-        _runtime.UnexpectedExit += message => OnUi(() => { Notification = message; _ = HandleUnexpectedExitAsync(); });
+        _runtime.Log += AddLog;
+        _runtime.UnexpectedExit += message => OnUi(() => HandleUnexpectedExit(message));
         _saveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(450) };
         _saveTimer.Tick += (_, _) => { _saveTimer.Stop(); Save(); };
         _statsTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         _statsTimer.Tick += async (_, _) => await UpdateStatsAsync();
-        _statsTimer.Start();
+        _logTimer = new DispatcherTimer(DispatcherPriority.Background, _dispatcher) { Interval = TimeSpan.FromMilliseconds(250) };
+        _logTimer.Tick += (_, _) =>
+        {
+            _logTimer.Stop();
+            FlushLogs();
+            Interlocked.Exchange(ref _logFlushScheduled, 0);
+            if (_pendingLogs.HasPending) ScheduleLogFlush();
+        };
         foreach (var app in Apps) app.PropertyChanged += AppChanged;
         foreach (var profile in Profiles) profile.PropertyChanged += ProfileChanged;
         Apps.CollectionChanged += CollectionChanged;
@@ -105,7 +119,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         AddRuleCommand = new RelayCommand(AddRule, () => CanEdit && !string.IsNullOrWhiteSpace(RuleValue));
         RefreshCommand = new RelayCommand(() => _ = RefreshSubscriptionsAsync(), () => CanEdit && Subscriptions.Count > 0);
         RemoveSubscriptionCommand = new RelayCommand(RemoveSubscription, () => CanEdit && SelectedSubscription is not null);
-        ClearLogsCommand = new RelayCommand(Logs.Clear);
+        ClearLogsCommand = new RelayCommand(() => { _pendingLogs.Clear(); Logs.Clear(); });
         DiscordPresetCommand = new RelayCommand(ApplyDiscordPreset, () => CanEdit);
     }
 
@@ -121,8 +135,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     }
     public DestinationRule? SelectedRule { get => _selectedRule; set { Set(ref _selectedRule, value); CommandManager.InvalidateRequerySuggested(); } }
     public Subscription? SelectedSubscription { get => _selectedSubscription; set { Set(ref _selectedSubscription, value); CommandManager.InvalidateRequerySuggested(); } }
-    public bool IsBusy { get => _busy; private set { if (Set(ref _busy, value)) { Changed(nameof(CanEdit)); Changed(nameof(ConnectLabel)); Changed(nameof(ConnectionHeadline)); Changed(nameof(IndicatorColor)); CommandManager.InvalidateRequerySuggested(); } } }
-    public bool IsConnected { get => _connected; private set { if (Set(ref _connected, value)) { Changed(nameof(CanEdit)); Changed(nameof(ConnectLabel)); Changed(nameof(ConnectColor)); Changed(nameof(ConnectionHeadline)); Changed(nameof(ConnectionHint)); Changed(nameof(IndicatorColor)); CommandManager.InvalidateRequerySuggested(); } } }
+    public bool IsBusy { get => _busy; private set { if (Set(ref _busy, value)) { Changed(nameof(CanEdit)); Changed(nameof(CanChangeProxyDns)); Changed(nameof(ConnectLabel)); Changed(nameof(ConnectionHeadline)); Changed(nameof(IndicatorColor)); CommandManager.InvalidateRequerySuggested(); } } }
+    public bool IsConnected { get => _connected; private set { if (Set(ref _connected, value)) { UpdateMonitoring(); Changed(nameof(CanEdit)); Changed(nameof(CanChangeProxyDns)); Changed(nameof(ConnectLabel)); Changed(nameof(ConnectColor)); Changed(nameof(ConnectionHeadline)); Changed(nameof(ConnectionHint)); Changed(nameof(IndicatorColor)); CommandManager.InvalidateRequerySuggested(); } } }
     public bool CanEdit => !IsBusy && !IsConnected;
     public string ConnectLabel => IsBusy ? "Please wait…" : IsConnected ? "Disconnect" : "Connect";
     public string ConnectColor => IsConnected ? "#FF9AAB" : "#A5F3CD";
@@ -132,6 +146,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public string SelectedName => SelectedProfile?.Name ?? "No server selected";
     public string SelectedDetail => SelectedProfile is { } p ? $"{p.ProtocolLabel}  /  {p.Subtitle}" : "Add a share link or a subscription to begin.";
     public string ProfileCount => Profiles.Count.ToString();
+    public string AppVersion => typeof(MainViewModel).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "1.0.0";
+    public string VersionLabel => "VERSION " + AppVersion;
     public bool NoProfiles => Profiles.Count == 0;
     public string SelectedAppsCount => Apps.Count(x => x.Enabled).ToString();
     public string SelectedAppsSummary => Apps.Any(x => x.Enabled) ? string.Join(", ", Apps.Where(x => x.Enabled).Select(x => x.Name)) : "No apps selected";
@@ -159,15 +175,16 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public int RoutingIndex
     {
         get => (int)_state.Settings.RoutingMode;
-        set { if (value is < 0 or > 2) return; _state.Settings.RoutingMode = (RoutingMode)value; Changed(); Changed(nameof(RoutingSummary)); Changed(nameof(RoutingLabel)); ScheduleSave(); }
+        set { if (!CanEdit || value is < 0 or > 2) return; _state.Settings.RoutingMode = (RoutingMode)value; Changed(); Changed(nameof(RoutingSummary)); Changed(nameof(RoutingLabel)); Changed(nameof(CanChangeProxyDns)); ScheduleSave(); }
     }
     public int TunnelIndex
     {
         get => (int)_state.Settings.TunnelMode;
-        set { if (value is < 0 or > 1) return; _state.Settings.TunnelMode = (TunnelMode)value; if (value == 1) RoutingIndex = 2; Changed(); Changed(nameof(ModeLabel)); ScheduleSave(); }
+        set { if (!CanEdit || value is < 0 or > 1) return; _state.Settings.TunnelMode = (TunnelMode)value; if (value == 1) RoutingIndex = 2; Changed(); Changed(nameof(ModeLabel)); ScheduleSave(); }
     }
     public bool BypassLan { get => _state.Settings.BypassLan; set { _state.Settings.BypassLan = value; Changed(); ScheduleSave(); } }
     public bool ProxyDns { get => _state.Settings.ProxyDns; set { _state.Settings.ProxyDns = value; Changed(); ScheduleSave(); } }
+    public bool CanChangeProxyDns => CanEdit && _state.Settings.RoutingMode == RoutingMode.All;
     public bool MinimizeToTray { get => _state.Settings.MinimizeToTray; set { _state.Settings.MinimizeToTray = value; Changed(); ScheduleSave(); } }
     public string ProxyPort
     {
@@ -207,7 +224,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         try
         {
             Notification = "Fetching subscription securely…";
-            var result = await _subscriptions.FetchAsync(url);
+            var result = await _subscriptions.FetchAsync(url, _lifetime.Token);
             if (result.Profiles.Count == 0) throw new FormatException(result.Issues.FirstOrDefault()?.Message ?? "Subscription contains no supported servers.");
             var subscription = new Subscription { Name = string.IsNullOrWhiteSpace(name) ? "Subscription" : name, Url = url.Trim(), LastUpdated = DateTimeOffset.Now };
             Subscriptions.Add(subscription);
@@ -230,7 +247,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             foreach (var subscription in Subscriptions.ToList())
             {
                 Notification = $"Refreshing {subscription.Name}…";
-                var result = await _subscriptions.FetchAsync(subscription.Url);
+                var result = await _subscriptions.FetchAsync(subscription.Url, _lifetime.Token);
                 // A malformed subscription never replaces working profiles.
                 if (result.Profiles.Count == 0 || result.Issues.Count > 0)
                     throw new FormatException("Subscription could not be fully parsed; existing servers were kept. " + result.Issues.FirstOrDefault()?.Message);
@@ -293,25 +310,26 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         if (SelectedProfile is null) return;
         if (_state.Settings.TunnelMode == TunnelMode.Tun && !CoreRuntime.IsAdministrator()) { Save(); ElevationRequested?.Invoke(); return; }
         IsBusy = true; Status = "Starting…"; CheckResult = "Not checked";
-        _operation?.Dispose(); _operation = new CancellationTokenSource();
+        _operation?.Dispose(); _operation = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
         try
         {
             Save();
-            await _runtime.StartAsync(SelectedProfile, _state.Settings, Apps, Rules, _operation.Token);
-            IsConnected = true; Status = _state.Settings.TunnelMode == TunnelMode.Tun ? "Tunnel active" : "Proxy ready";
+            await _runtime.StartAsync(SelectedProfile, _state.Settings, Apps.ToArray(), Rules.ToArray(), _operation.Token);
+            if (_disposed) return;
+            if (!_runtime.IsRunning) throw new InvalidOperationException("The network core stopped during startup. Check Diagnostics.");
+            IsConnected = true; Status = _state.Settings.TunnelMode == TunnelMode.Tun ? (_runtime.IsIpv4OnlyTunnel ? "IPv4 tunnel active" : "Tunnel active") : "Proxy ready";
             _lastDownload = 0; _lastUpload = 0; _lastStatsAt = null; _history.Clear(); _uploadHistory.Clear();
             Chart = [new(0, 98), new(700, 98)]; UploadChart = [new(0, 98), new(700, 98)];
             Notification = _state.Settings.TunnelMode == TunnelMode.Tun ? "Tunnel active. Restart Discord (or reconnect its voice call) so existing sockets use the new route." : $"Proxy ready at {LocalProxyLabel}. Configure HTTP or SOCKS5 in your app; Windows system proxy is unchanged.";
+            if (_runtime.IsIpv4OnlyTunnel) Notification = "The IPv4 tunnel is active. IPv6 is unavailable on this Windows configuration and is not captured. Restart Discord or reconnect its voice call.";
         }
         catch (Exception ex) { IsConnected = false; Status = "Connection failed"; NotifyError(ex); }
         finally { IsBusy = false; }
     }
-    private async Task HandleUnexpectedExitAsync()
+    private void HandleUnexpectedExit(string message)
     {
-        if (_disposed || IsBusy) return;
-        IsBusy = true;
-        try { await _runtime.StopAsync(); IsConnected = false; Status = "Core stopped"; }
-        finally { IsBusy = false; }
+        if (_disposed || _runtime.IsRunning) return;
+        IsConnected = false; Status = "Core stopped"; Notification = message;
     }
     private async Task TestProfilesAsync()
     {
@@ -322,13 +340,14 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             using var concurrency = new SemaphoreSlim(6);
             await Task.WhenAll(Profiles.ToList().Select(async profile =>
             {
-                await concurrency.WaitAsync();
-                try { profile.Latency = null; profile.TestStatus = "Testing…"; profile.Latency = await CoreRuntime.ProbeTcpAsync(profile); }
+                await concurrency.WaitAsync(_lifetime.Token);
+                try { profile.Latency = null; profile.TestStatus = "Testing…"; profile.Latency = await CoreRuntime.ProbeTcpAsync(profile, _lifetime.Token); }
                 catch (Exception ex) when (ex is SocketException or OperationCanceledException) { profile.Latency = null; profile.TestStatus = "Unreachable"; }
                 finally { concurrency.Release(); }
             }));
             Notification = "TCP tests complete. Use Check connection after connecting for an end-to-end HTTPS test.";
         }
+        catch (Exception ex) { if (!_disposed) NotifyError(ex); }
         finally { IsBusy = false; }
     }
     private async Task CheckAsync()
@@ -340,13 +359,13 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     }
     private async Task UpdateStatsAsync()
     {
-        if (_statsBusy || !IsConnected) return;
+        if (_disposed || _statsBusy || !IsConnected || !_monitoring) return;
         _statsBusy = true;
         try
         {
             Uptime = _runtime.ConnectedAt is { } started ? (DateTimeOffset.UtcNow - started).ToString(@"hh\:mm\:ss") : "00:00:00";
-            var stats = await _runtime.GetStatsAsync();
-            if (stats is null) return;
+            var stats = await _runtime.GetStatsAsync(_lifetime.Token);
+            if (stats is null || _disposed || !IsConnected || !_monitoring) return;
             var now = DateTimeOffset.UtcNow;
             var seconds = _lastStatsAt is { } last ? Math.Max(0.1, (now - last).TotalSeconds) : 1;
             var rate = Math.Max(0, stats.Download - _lastDownload) / seconds;
@@ -360,6 +379,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             var peak = Math.Max(1024, Math.Max(_history.DefaultIfEmpty().Max(), _uploadHistory.DefaultIfEmpty().Max()));
             Chart = BuildChart(_history, peak); UploadChart = BuildChart(_uploadHistory, peak);
         }
+        catch (Exception ex) { if (!_disposed) AddLog("Statistics unavailable: " + SafeError(ex)); }
         finally { _statsBusy = false; }
     }
     private static PointCollection BuildChart(IEnumerable<double> samples, double peak)
@@ -394,8 +414,38 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     }
     private void NotifyError(Exception ex) { Notification = SafeError(ex); AddLog(Notification); }
     private static string SafeError(Exception ex) => ex is OperationCanceledException ? "The operation timed out or was cancelled." : new LogSanitizer().Clean(ex.Message);
-    private void AddLog(string text) { Logs.Add($"{DateTime.Now:HH:mm:ss}  {text}"); while (Logs.Count > 400) Logs.RemoveAt(0); }
-    private static void OnUi(Action action) => System.Windows.Application.Current.Dispatcher.BeginInvoke(action);
-    public string ExportDiagnostics() => $"Nava 1.0.0 | {Environment.OSVersion}\n{CoreStatus}\nMode: {ModeLabel}; Routing: {RoutingLabel}\nStatus: {Status}\n\n" + string.Join(Environment.NewLine, Logs);
-    public void Dispose() { if (_disposed) return; _disposed = true; _operation?.Cancel(); _saveTimer.Stop(); _statsTimer.Stop(); Save(); _runtime.Dispose(); _subscriptions.Dispose(); _operation?.Dispose(); }
+    private void AddLog(string text)
+    {
+        if (_disposed) return;
+        _pendingLogs.Write($"{DateTime.Now:HH:mm:ss}  {_runtime.Sanitize(text)}");
+        ScheduleLogFlush();
+    }
+    private void ScheduleLogFlush()
+    {
+        if (_disposed || _dispatcher.HasShutdownStarted || Interlocked.CompareExchange(ref _logFlushScheduled, 1, 0) != 0) return;
+        _dispatcher.BeginInvoke(DispatcherPriority.Background, () => { if (!_disposed) _logTimer.Start(); });
+    }
+    private void FlushLogs() => Logs.AppendBatch(_pendingLogs.Drain());
+    private void OnUi(Action action)
+    {
+        if (!_disposed && !_dispatcher.HasShutdownStarted) _dispatcher.BeginInvoke(() => { if (!_disposed) action(); });
+    }
+    public void SetMonitoring(bool enabled) { _monitoring = enabled; UpdateMonitoring(); }
+    private void UpdateMonitoring() { _statsTimer.Stop(); if (IsConnected && _monitoring && !_disposed) _statsTimer.Start(); }
+    public string ExportDiagnostics()
+    {
+        FlushLogs();
+        return $"Nava {AppVersion} | {Environment.OSVersion}\n{CoreStatus}\nMode: {ModeLabel}; Routing: {RoutingLabel}\nStatus: {Status}\n\n" + string.Join(Environment.NewLine, Logs);
+    }
+    public async ValueTask DisposeAsync()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _operation?.Cancel(); _lifetime.Cancel();
+        _saveTimer.Stop(); _statsTimer.Stop(); _logTimer.Stop();
+        Save();
+        await _runtime.DisposeAsync().ConfigureAwait(false);
+        _subscriptions.Dispose(); _operation?.Dispose();
+    }
+    public void Dispose() => DisposeAsync().AsTask().GetAwaiter().GetResult();
 }

@@ -16,6 +16,9 @@ config = request({"action": "build", "server": result['profiles'][0], "proxyPort
 sing = json.loads(config['singBox'])
 assert all(i['type'] != 'tun' and i.get('listen') == '127.0.0.1' for i in sing['inbounds'])
 assert config['apiSecret']
+assert sing['dns']['final'] == 'dns-proxy'
+assert sing['log']['level'] == 'warn'
+assert not any(rule.get('action') == 'sniff' for rule in sing['route']['rules'])
 (stage / 'sing.json').write_text(config['singBox'])
 if config.get('xray'):
     (stage / 'xray.json').write_text(config['xray'])

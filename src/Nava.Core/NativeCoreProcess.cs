@@ -15,6 +15,7 @@ internal sealed class NativeCoreProcess : IDisposable
     private readonly AnonymousPipeServerStream _error;
     private readonly Task _outputPump;
     private readonly Task _errorPump;
+    public Task OutputCompletion { get; }
     public bool HasExited => _process.HasExited;
     private NativeCoreProcess(Process process, AnonymousPipeServerStream output, AnonymousPipeServerStream error, Action<string> log, Action exited)
     {
@@ -23,6 +24,7 @@ internal sealed class NativeCoreProcess : IDisposable
         _process.Exited += (_, _) => exited();
         _outputPump = PumpAsync(output, log);
         _errorPump = PumpAsync(error, log);
+        OutputCompletion = Task.WhenAll(_outputPump, _errorPump);
     }
     public static NativeCoreProcess Start(string executable, string[] arguments, KillJob job, Action<string> log, Action exited)
     {

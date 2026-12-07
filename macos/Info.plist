@@ -8,7 +8,8 @@
   <key>CFBundleIconFile</key><string>Nava.icns</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>1.0.0</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleVersion</key><string>4</string>
+  <key>NavaVersion</key><string>1.0.0-preview.4</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSHumanReadableCopyright</key><string>Copyright © 2026 Nava contributors. GPL-3.0-or-later.</string>
