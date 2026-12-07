@@ -59,18 +59,18 @@ private final class EchoFixture {
         defer { try? FileManager.default.removeItem(at: temporary) }
         var passed = 0, failed = 0
         func expect(_ value: Bool, _ message: String) throws { if !value { throw NavaError.message(message) } }
-        func test(_ name: String, _ body: @MainActor () async throws -> Void) async {
+        @MainActor func test(_ name: String, _ body: @MainActor () async throws -> Void) async {
             do { try await body(); passed += 1; print("PASS " + name) }
             catch { failed += 1; print("FAIL \(name): \(error)") }
         }
-        func waitFor(_ predicate: @MainActor () -> Bool) async throws {
+        @MainActor func waitFor(_ predicate: @MainActor () -> Bool) async throws {
             for _ in 0..<100 { if predicate() { return }; try await Task.sleep(nanoseconds: 100_000_000) }
             throw NavaError.message("Condition did not settle before its deadline.")
         }
         func server(_ outbound: String = #"{"type":"direct"}"#) -> Server {
             Server(id: UUID().uuidString, name: "Local test", protocol: "direct", host: "127.0.0.1", port: 1080, transport: "tcp", security: "none", engine: 1, outbound: outbound)
         }
-        func configure(_ model: NavaModel, _ outbound: String = #"{"type":"direct"}"#) throws {
+        @MainActor func configure(_ model: NavaModel, _ outbound: String = #"{"type":"direct"}"#) throws {
             let profile = server(outbound); model.servers = [profile]; model.selection = profile.id
             model.port = String(try NetworkPort.free())
         }
